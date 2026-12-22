@@ -4,13 +4,17 @@ import (
 	"bufio"
 	"context"
 	"fmt"
-	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"yt-music-dl/internal/logger"
 )
+
+// ctrlMu serialises console attach/detach: those calls are process-wide, so
+// two jobs being cancelled at once would otherwise step on each other.
+var ctrlMu sync.Mutex
 
 type Options struct {
 	URL        string
@@ -24,11 +28,6 @@ type Options struct {
 }
 
 func Run(opts Options, onLog func(string)) (string, error) {
-	before, err := snapMp3s(opts.OutputDir)
-	if err != nil {
-		return "", fmt.Errorf("snapshot dir: %w", err)
-	}
-
 	ytDlp := filepath.Join(opts.BinDir, "yt-dlp.exe")
 
 	outputTmpl := filepath.Join(opts.OutputDir, "%(title)s.%(ext)s")
@@ -81,12 +80,22 @@ func Run(opts Options, onLog func(string)) (string, error) {
 		return "", fmt.Errorf("start yt-dlp: %w", err)
 	}
 
+	finished := make(chan struct{})
+	defer close(finished)
+
 	if opts.Ctx != nil {
 		go func() {
-			<-opts.Ctx.Done()
+			select {
+			case <-opts.Ctx.Done():
+			case <-finished:
+				return
+			}
 			if cmd.Process == nil {
 				return
 			}
+
+			ctrlMu.Lock()
+			defer ctrlMu.Unlock()
 
 			kernel32 := syscall.NewLazyDLL("kernel32.dll")
 			freeConsole := kernel32.NewProc("FreeConsole")
@@ -106,6 +115,10 @@ func Run(opts Options, onLog func(string)) (string, error) {
 		}()
 	}
 
+	var destMu sync.Mutex
+	var lastDest string
+	seen := make(map[string]struct{})
+
 	streamDone := make(chan struct{}, 2)
 	stream := func(r interface{ Read([]byte) (int, error) }) {
 		scanner := bufio.NewScanner(r)
@@ -118,13 +131,23 @@ func Run(opts Options, onLog func(string)) (string, error) {
 			logger.Log.Info("[yt-dlp] " + line)
 			onLog(line)
 
-			if opts.OnFile != nil && opts.IsPlaylist && strings.HasPrefix(line, "[ExtractAudio] Destination:") {
-				dest := strings.TrimPrefix(line, "[ExtractAudio] Destination:")
-				dest = strings.TrimSpace(dest)
-				if !filepath.IsAbs(dest) {
-					dest = filepath.Join(opts.OutputDir, dest)
-				}
-				logger.Log.WithField("path", dest).Info("file ready via ExtractAudio log")
+			dest, ok := extractedFile(line)
+			if !ok {
+				continue
+			}
+			if !filepath.IsAbs(dest) {
+				dest = filepath.Join(opts.OutputDir, dest)
+			}
+			destMu.Lock()
+			_, dup := seen[dest]
+			seen[dest] = struct{}{}
+			lastDest = dest
+			destMu.Unlock()
+			if dup {
+				continue
+			}
+			logger.Log.WithField("path", dest).Info("file ready via ExtractAudio log")
+			if opts.IsPlaylist && opts.OnFile != nil {
 				opts.OnFile(dest)
 			}
 		}
@@ -149,26 +172,40 @@ func Run(opts Options, onLog func(string)) (string, error) {
 		return "", fmt.Errorf("yt-dlp exited: %w", waitErr)
 	}
 
-	// For single track: return the new mp3 path via diff
-	// For playlist: OnFile already called per track, return empty
+	// Playlist: OnFile already called per track, return empty.
+	// Single track: return the path reported by yt-dlp. A directory diff is not
+	// usable here because other jobs may be writing to the same folder.
 	if opts.IsPlaylist {
 		return "", nil
 	}
 
-	after, err := snapMp3s(opts.OutputDir)
-	if err != nil {
-		return "", fmt.Errorf("read dir after download: %w", err)
+	destMu.Lock()
+	defer destMu.Unlock()
+	if lastDest == "" {
+		return "", fmt.Errorf("download finished but yt-dlp did not report an mp3 file")
 	}
+	return lastDest, nil
+}
 
-	for name := range after {
-		if _, existed := before[name]; !existed {
-			path := filepath.Join(opts.OutputDir, name)
-			logger.Log.WithField("path", path).Info("new mp3 detected")
-			return path, nil
+// extractedFile returns the mp3 path from a yt-dlp ExtractAudio log line.
+func extractedFile(line string) (string, bool) {
+	const dest = "[ExtractAudio] Destination:"
+	const skip = "[ExtractAudio] Not converting audio "
+	const existing = "[download] "
+	const existingSuffix = ".mp3 has already been downloaded"
+	switch {
+	case strings.HasPrefix(line, existing) && strings.HasSuffix(line, existingSuffix):
+		path := strings.TrimPrefix(line, existing)
+		return strings.TrimSuffix(path, " has already been downloaded"), true
+	case strings.HasPrefix(line, dest):
+		return strings.TrimSpace(strings.TrimPrefix(line, dest)), true
+	case strings.HasPrefix(line, skip):
+		rest := strings.TrimPrefix(line, skip)
+		if i := strings.Index(rest, "; file is already in target format"); i != -1 {
+			return strings.TrimSpace(rest[:i]), true
 		}
 	}
-
-	return "", fmt.Errorf("download finished but no new mp3 found in %s", opts.OutputDir)
+	return "", false
 }
 
 func scanCR(data []byte, atEOF bool) (advance int, token []byte, err error) {
@@ -184,20 +221,6 @@ func scanCR(data []byte, atEOF bool) (advance int, token []byte, err error) {
 		return len(data), data, nil
 	}
 	return 0, nil, nil
-}
-
-func snapMp3s(dir string) (map[string]struct{}, error) {
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return nil, err
-	}
-	m := make(map[string]struct{}, len(entries))
-	for _, e := range entries {
-		if filepath.Ext(e.Name()) == ".mp3" {
-			m[e.Name()] = struct{}{}
-		}
-	}
-	return m, nil
 }
 
 func IsPlaylistURL(url string) bool {

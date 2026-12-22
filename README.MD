@@ -109,4 +109,4 @@ Please keep PRs focused. Open an issue first for larger changes.
 - [ ] macOS support
 - [ ] Linux support
 - [x] Playlist download support
-- [ ] Download queue / batch mode
+- [x] Download queue / batch mode

@@ -18,13 +18,21 @@ import (
 	"github.com/wailsapp/wails/v2/pkg/runtime"
 )
 
+const maxParallelJobs = 3
+
 type App struct {
-	ctx      context.Context
-	cancelDl context.CancelFunc
-	cancelMu sync.Mutex
+	ctx    context.Context
+	jobsMu sync.Mutex
+	jobs   map[string]context.CancelFunc
+	slots  chan struct{}
 }
 
-func NewApp() *App { return &App{} }
+func NewApp() *App {
+	return &App{
+		jobs:  make(map[string]context.CancelFunc),
+		slots: make(chan struct{}, maxParallelJobs),
+	}
+}
 
 func (a *App) startup(ctx context.Context) { a.ctx = ctx }
 
@@ -155,6 +163,7 @@ type DownloadReady struct {
 }
 
 type TrackReady struct {
+	JobID string        `json:"jobId"`
 	Path  string        `json:"path"`
 	Title string        `json:"title"`
 	Track *deezer.Track `json:"track"`
@@ -162,17 +171,54 @@ type TrackReady struct {
 	Total int           `json:"total"`
 }
 
-func (a *App) CancelDownload() {
-	a.cancelMu.Lock()
-	defer a.cancelMu.Unlock()
-	if a.cancelDl != nil {
-		logger.Log.Info("cancelling download")
-		a.cancelDl()
-		a.cancelDl = nil
+// QueueItem is created by the frontend so it can track a job before the
+// first event arrives.
+type QueueItem struct {
+	ID  string `json:"id"`
+	URL string `json:"url"`
+}
+
+type JobStatus struct {
+	ID     string `json:"id"`
+	Status string `json:"status"`
+	Error  string `json:"error,omitempty"`
+}
+
+type JobLog struct {
+	ID   string `json:"id"`
+	Line string `json:"line"`
+}
+
+func (a *App) CancelDownload(id string) {
+	a.jobsMu.Lock()
+	cancel := a.jobs[id]
+	a.jobsMu.Unlock()
+	if cancel != nil {
+		logger.Log.WithField("job", id).Info("cancelling download")
+		cancel()
 	}
 }
 
-func (a *App) StartDownload(url string) error {
+func (a *App) CancelAllDownloads() {
+	a.jobsMu.Lock()
+	cancels := make([]context.CancelFunc, 0, len(a.jobs))
+	for _, cancel := range a.jobs {
+		cancels = append(cancels, cancel)
+	}
+	a.jobsMu.Unlock()
+	logger.Log.WithField("count", len(cancels)).Info("cancelling all downloads")
+	for _, cancel := range cancels {
+		cancel()
+	}
+}
+
+func (a *App) emitStatus(id, status, errMsg string) {
+	runtime.EventsEmit(a.ctx, "download:status", JobStatus{ID: id, Status: status, Error: errMsg})
+}
+
+// AddToQueue starts every item as its own job. At most maxParallelJobs run at
+// once; the rest stay "queued" until a slot frees up.
+func (a *App) AddToQueue(items []QueueItem) error {
 	s, err := settings.Load()
 	if err != nil {
 		return err
@@ -188,68 +234,91 @@ func (a *App) StartDownload(url string) error {
 	if err != nil {
 		return err
 	}
-	isPlaylist := downloader.IsPlaylistURL(url)
-	logger.Log.WithFields(map[string]interface{}{
-		"url":        url,
-		"isPlaylist": isPlaylist,
-	}).Info("starting download")
 
-	ctx, cancel := context.WithCancel(context.Background())
-	a.cancelMu.Lock()
-	a.cancelDl = cancel
-	a.cancelMu.Unlock()
+	for _, item := range items {
+		ctx, cancel := context.WithCancel(context.Background())
+		a.jobsMu.Lock()
+		a.jobs[item.ID] = cancel
+		a.jobsMu.Unlock()
 
-	go func() {
-		defer func() {
-			a.cancelMu.Lock()
-			a.cancelDl = nil
-			a.cancelMu.Unlock()
-		}()
-
-		trackIndex := 0
-		mp3Path, err := downloader.Run(downloader.Options{
-			URL:        url,
-			OutputDir:  s.OutputDir,
-			CookiePath: s.CookiePath,
-			BinDir:     binDir,
-			UseDeno:    depStatus.Deno,
-			IsPlaylist: isPlaylist,
-			Ctx:        ctx,
-			OnFile: func(path string) {
-				trackIndex++
-				idx := trackIndex
-				go a.processTrack(path, idx, 0)
-			},
-		}, func(line string) {
-			logger.Log.Info("[yt-dlp] " + line)
-			runtime.EventsEmit(a.ctx, "download:log", line)
-		})
-
-		if err != nil {
-			if err == context.Canceled {
-				logger.Log.Info("download cancelled")
-				runtime.EventsEmit(a.ctx, "download:cancelled", nil)
-				return
-			}
-			logger.Log.WithError(err).Error("download failed")
-			runtime.EventsEmit(a.ctx, "download:error", err.Error())
-			return
-		}
-
-		if !isPlaylist && mp3Path != "" && trackIndex == 0 {
-			go func() {
-				a.processTrack(mp3Path, 1, 0)
-				runtime.EventsEmit(a.ctx, "download:done", nil)
-			}()
-		}
-		if isPlaylist {
-			runtime.EventsEmit(a.ctx, "download:playlist-done", nil)
-		}
-	}()
+		go a.runJob(ctx, item, s, binDir, depStatus.Deno)
+	}
 	return nil
 }
 
-func (a *App) processTrack(mp3Path string, index int, total int) {
+func (a *App) runJob(ctx context.Context, item QueueItem, s settings.Settings, binDir string, useDeno bool) {
+	defer func() {
+		a.jobsMu.Lock()
+		if cancel := a.jobs[item.ID]; cancel != nil {
+			cancel()
+		}
+		delete(a.jobs, item.ID)
+		a.jobsMu.Unlock()
+	}()
+
+	select {
+	case a.slots <- struct{}{}:
+		defer func() { <-a.slots }()
+	case <-ctx.Done():
+		a.emitStatus(item.ID, "cancelled", "")
+		return
+	}
+
+	isPlaylist := downloader.IsPlaylistURL(item.URL)
+	logger.Log.WithFields(map[string]interface{}{
+		"job":        item.ID,
+		"url":        item.URL,
+		"isPlaylist": isPlaylist,
+	}).Info("starting download")
+	a.emitStatus(item.ID, "downloading", "")
+
+	var tagWg sync.WaitGroup
+	var trackMu sync.Mutex
+	trackIndex := 0
+
+	mp3Path, err := downloader.Run(downloader.Options{
+		URL:        item.URL,
+		OutputDir:  s.OutputDir,
+		CookiePath: s.CookiePath,
+		BinDir:     binDir,
+		UseDeno:    useDeno,
+		IsPlaylist: isPlaylist,
+		Ctx:        ctx,
+		OnFile: func(path string) {
+			trackMu.Lock()
+			trackIndex++
+			idx := trackIndex
+			trackMu.Unlock()
+			tagWg.Add(1)
+			go func() {
+				defer tagWg.Done()
+				a.processTrack(item.ID, path, idx, 0)
+			}()
+		},
+	}, func(line string) {
+		runtime.EventsEmit(a.ctx, "download:log", JobLog{ID: item.ID, Line: line})
+	})
+
+	tagWg.Wait()
+
+	if err != nil {
+		if err == context.Canceled {
+			logger.Log.WithField("job", item.ID).Info("download cancelled")
+			a.emitStatus(item.ID, "cancelled", "")
+			return
+		}
+		logger.Log.WithError(err).WithField("job", item.ID).Error("download failed")
+		a.emitStatus(item.ID, "error", err.Error())
+		return
+	}
+
+	if !isPlaylist && mp3Path != "" {
+		a.processTrack(item.ID, mp3Path, 1, 1)
+	}
+	a.emitStatus(item.ID, "done", "")
+}
+
+func (a *App) processTrack(jobID string, mp3Path string, index int, total int) {
 	filename := strings.TrimSuffix(filepath.Base(mp3Path), ".mp3")
 	if idx := strings.Index(filename, " - "); idx != -1 {
 		candidate := filename[idx+3:]
@@ -284,6 +353,7 @@ func (a *App) processTrack(mp3Path string, index int, total int) {
 	}
 
 	runtime.EventsEmit(a.ctx, "download:track", TrackReady{
+		JobID: jobID,
 		Path:  mp3Path,
 		Title: filename,
 		Track: matched,

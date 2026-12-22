@@ -7,8 +7,9 @@ import {
   SaveSettings,
   SaveCookieFile,
   SearchDeezer,
-  StartDownload,
+  AddToQueue,
   CancelDownload,
+  CancelAllDownloads,
   TagFile,
   TagFileManual,
   SelectOutputDir,
@@ -28,8 +29,9 @@ export {
   SaveSettings,
   SaveCookieFile,
   SearchDeezer,
-  StartDownload,
+  AddToQueue,
   CancelDownload,
+  CancelAllDownloads,
   TagFile,
   TagFileManual,
   SelectOutputDir,
@@ -61,6 +63,7 @@ export type Track = {
 };
 
 export type TrackReady = {
+  jobId: string;
   path: string;
   title: string;
   track: Track | null;

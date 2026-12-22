@@ -1,12 +1,12 @@
 "use client";
 
-import { useState, useCallback, useEffect } from "react";
-import { Input } from "@/components/ui/input";
+import { useState, useEffect } from "react";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
-import { StartDownload, CancelDownload, LogFrontend, CheckDeps } from "@/lib/wails";
-import { useWailsEvent } from "@/lib/useWailsEvent";
-import type { Track } from "@/lib/wails";
+import { Textarea } from "@/components/ui/textarea";
+import { CheckDeps } from "@/lib/wails";
+import { useQueue, isActive, isPlaylistUrl } from "@/lib/queue";
+import type { Job, JobStatus, TrackItem } from "@/lib/queue";
 import Image from "next/image";
 import {
   Info,
@@ -16,7 +16,9 @@ import {
   Music,
   Square,
   Tag,
-  Wrench,
+  Pencil,
+  X,
+  ListPlus,
 } from "lucide-react";
 import { SettingsModal } from "@/components/SettingsModal";
 import { AboutModal } from "@/components/AboutModal";
@@ -24,42 +26,40 @@ import { BugReportModal } from "@/components/BugReportModal";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 
-type TrackPhase = "tagging" | "done" | "error";
-
-type TrackItem = {
-  index: number;
-  path: string;
-  title: string;
-  track: Track | null;
-  phase: TrackPhase;
-};
-
-type Phase = "idle" | "downloading" | "done" | "cancelled" | "error";
-
-function isPlaylistUrl(url: string): boolean {
-  return (
-    url.includes("playlist?list=") ||
-    (url.includes("list=") && !url.includes("watch?v="))
-  );
+function parseUrls(text: string): string[] {
+  const seen = new Set<string>();
+  for (const raw of text.split(/[\s,]+/)) {
+    const url = raw.trim();
+    if (/^https?:\/\//i.test(url)) seen.add(url);
+  }
+  return Array.from(seen);
 }
 
-function TrackCard({ item }: { item: TrackItem }) {
-  const router = useRouter();
-  const badgeVariant = item.phase === "done" ? "outline" : "secondary";
-  const badgeLabel =
-    item.phase === "tagging"
-      ? "Tagging..."
-      : item.phase === "done"
-      ? "Done"
-      : "Error";
+const STATUS_LABEL: Record<JobStatus, string> = {
+  queued: "Queued",
+  downloading: "Downloading",
+  done: "Done",
+  cancelled: "Stopped",
+  error: "Error",
+};
 
-  function handleFixMetadata() {
-    const params = new URLSearchParams({ path: item.path, title: item.title });
+function shortUrl(url: string): string {
+  return url.replace(/^https?:\/\/(www\.)?/i, "");
+}
+
+function TrackRow({ item }: { item: TrackItem }) {
+  const router = useRouter();
+
+  function handleEdit() {
+    const params = new URLSearchParams({
+      path: item.path,
+      title: item.track?.title ?? item.title,
+    });
     router.push(`/metadata?${params.toString()}`);
   }
 
   return (
-    <div className="flex items-center gap-3 p-3 rounded-lg border border-border bg-accent/20">
+    <div className="flex items-center gap-3">
       {item.track?.coverUrl ? (
         <Image
           src={item.track.coverUrl}
@@ -85,45 +85,125 @@ function TrackCard({ item }: { item: TrackItem }) {
           <span className="text-xs text-muted-foreground">No metadata found</span>
         )}
       </div>
+      <Button
+        variant="ghost"
+        size="sm"
+        onClick={handleEdit}
+        className="h-7 px-2 gap-1 text-xs text-muted-foreground hover:text-foreground flex-shrink-0"
+      >
+        <Pencil size={11} />
+        Edit
+      </Button>
+    </div>
+  );
+}
 
-      <div className="flex items-center gap-2 flex-shrink-0 ml-auto">
-        {!item.track && item.phase === "done" && (
+function JobCard({ job }: { job: Job }) {
+  const { cancelJob, removeJob } = useQueue();
+  const active = isActive(job.status);
+  const badgeVariant =
+    job.status === "error"
+      ? "destructive"
+      : job.status === "done"
+      ? "outline"
+      : "secondary";
+
+  const progressLabel =
+    job.status === "queued"
+      ? "Waiting for a free slot..."
+      : job.playlistInfo
+      ? `Track ${job.playlistInfo.current} of ${job.playlistInfo.total}`
+      : "Downloading...";
+
+  return (
+    <div className="flex flex-col gap-3 p-3 rounded-lg border border-border bg-accent/20">
+      <div className="flex items-center gap-2">
+        <div className="flex flex-col min-w-0 flex-1">
+          <span className="text-xs text-muted-foreground truncate" title={job.url}>
+            {job.isPlaylist ? "Playlist · " : ""}
+            {shortUrl(job.url)}
+          </span>
+        </div>
+        <Badge variant={badgeVariant}>{STATUS_LABEL[job.status]}</Badge>
+        {active ? (
           <Button
-            variant="ghost"
+            variant="outline"
             size="sm"
-            onClick={handleFixMetadata}
-            className="h-7 px-2 gap-1 text-xs text-muted-foreground hover:text-foreground"
+            onClick={() => cancelJob(job.id)}
+            disabled={job.stopping}
+            className="h-7 px-2.5 gap-1.5 text-xs"
           >
-            <Wrench size={11} />
-            Fix
+            <Square size={11} />
+            {job.stopping ? "Stopping..." : job.status === "queued" ? "Remove" : "Stop"}
           </Button>
+        ) : (
+          <button
+            onClick={() => removeJob(job.id)}
+            className="text-muted-foreground hover:text-foreground transition-colors"
+            title="Remove from list"
+          >
+            <X size={16} />
+          </button>
         )}
-        <Badge variant={badgeVariant}>{badgeLabel}</Badge>
       </div>
+
+      {job.status === "downloading" && (
+        <div className="flex flex-col gap-1.5">
+          <div className="flex items-center gap-3">
+            <span className="text-xs text-muted-foreground animate-pulse">
+              {progressLabel}
+            </span>
+            {job.percent > 0 && (
+              <span className="text-xs tabular-nums text-muted-foreground">
+                {job.percent}%
+              </span>
+            )}
+          </div>
+          <div className="h-1 w-full rounded-full bg-muted overflow-hidden">
+            <div
+              className="h-full bg-primary transition-all duration-150 ease-linear"
+              style={{ width: `${job.percent}%` }}
+            />
+          </div>
+        </div>
+      )}
+
+      {job.status === "queued" && (
+        <span className="text-xs text-muted-foreground">{progressLabel}</span>
+      )}
+
+      {job.status === "error" && (
+        <p className="text-xs text-destructive break-words">
+          {job.error || "Something went wrong. Check the log file for details."}
+        </p>
+      )}
+
+      {job.tracks.length > 0 && (
+        <div className="flex flex-col gap-3">
+          {job.isPlaylist && (
+            <span className="text-xs text-muted-foreground">
+              {job.tracks.length}
+              {job.playlistInfo ? ` of ${job.playlistInfo.total}` : ""} tagged
+            </span>
+          )}
+          {job.tracks.map((t) => (
+            <TrackRow key={t.index} item={t} />
+          ))}
+        </div>
+      )}
     </div>
   );
 }
 
 export default function Home() {
-  const [url, setUrl] = useState("");
-  const [phase, setPhase] = useState<Phase>("idle");
-  const [tracks, setTracks] = useState<TrackItem[]>([]);
-  const [dlPercent, setDlPercent] = useState(0);
-  const [playlistInfo, setPlaylistInfo] = useState<{
-    current: number;
-    total: number;
-  } | null>(null);
+  const { jobs, addUrls, cancelAll, clearFinished } = useQueue();
+  const [input, setInput] = useState("");
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [aboutOpen, setAboutOpen] = useState(false);
   const [bugOpen, setBugOpen] = useState(false);
   const [missingDeps, setMissingDeps] = useState<string[]>([]);
-  const [stopping, setStopping] = useState(false);
 
-  const logToBackend = useCallback((level: string, msg: string) => {
-    LogFrontend(level, msg).catch(() => {});
-  }, []);
-
-  useEffect(() => {
+  function refreshDeps() {
     CheckDeps()
       .then((status) => {
         const missing: string[] = [];
@@ -132,124 +212,25 @@ export default function Home() {
         setMissingDeps(missing);
       })
       .catch(() => {});
-  }, []);
+  }
+
+  useEffect(refreshDeps, []);
 
   function handleSettingsClose() {
     setSettingsOpen(false);
-    CheckDeps()
-      .then((status) => {
-        const missing: string[] = [];
-        if (!status.ytDlp) missing.push("yt-dlp");
-        if (!status.ffmpeg) missing.push("ffmpeg");
-        setMissingDeps(missing);
-      })
-      .catch(() => {});
+    refreshDeps();
   }
 
-  const onDownloadLog = useCallback((line: unknown) => {
-    const text = String(line);
-    const pctMatch = text.match(/\[download\]\s+([\d.]+)%/);
-    if (pctMatch) setDlPercent(Math.round(parseFloat(pctMatch[1])));
+  const urls = parseUrls(input);
+  const playlistCount = urls.filter(isPlaylistUrl).length;
+  const activeCount = jobs.filter((j) => isActive(j.status)).length;
+  const finishedCount = jobs.length - activeCount;
 
-    const itemMatch = text.match(/Downloading item (\d+) of (\d+)/);
-    if (itemMatch) {
-      setPlaylistInfo({
-        current: parseInt(itemMatch[1]),
-        total: parseInt(itemMatch[2]),
-      });
-      setDlPercent(0);
-    }
-  }, []);
-
-  useWailsEvent("download:log", onDownloadLog);
-
-  const onTrack = useCallback((payload: unknown) => {
-    const { path, title, track, index } = payload as {
-      path: string;
-      title: string;
-      track: Track | null;
-      index: number;
-      total: number;
-    };
-    setTracks((prev) => {
-      const existing = prev.findIndex((t) => t.index === index);
-      const item: TrackItem = { index, path, title, track, phase: "done" };
-      if (existing !== -1) {
-        const next = [...prev];
-        next[existing] = item;
-        return next;
-      }
-      return [...prev, item].sort((a, b) => a.index - b.index);
-    });
-  }, []);
-
-  const onError = useCallback(
-    (msg: unknown) => {
-      logToBackend("error", `download:error event: ${msg}`);
-      setPhase("error");
-      setStopping(false);
-    },
-    [logToBackend]
-  );
-
-  const onCancelled = useCallback(() => {
-    setPhase("cancelled");
-    setStopping(false);
-  }, []);
-
-  const onPlaylistDone = useCallback(() => {
-    setPhase("done");
-    setStopping(false);
-  }, []);
-
-  const onDone = useCallback(() => {
-    setPhase("done");
-    setStopping(false);
-  }, []);
-
-  useWailsEvent("download:track", onTrack);
-  useWailsEvent("download:error", onError);
-  useWailsEvent("download:cancelled", onCancelled);
-  useWailsEvent("download:playlist-done", onPlaylistDone);
-  useWailsEvent("download:done", onDone);
-
-  async function handleStart() {
-    if (!url.trim()) return;
-    setPhase("downloading");
-    setTracks([]);
-    setDlPercent(0);
-    setPlaylistInfo(null);
-    setStopping(false);
-    try {
-      await StartDownload(url);
-    } catch (e) {
-      logToBackend("error", `StartDownload failed: ${e}`);
-      setPhase("error");
-    }
+  function handleAdd() {
+    if (urls.length === 0) return;
+    setInput("");
+    addUrls(urls);
   }
-
-  async function handleStop() {
-    setStopping(true);
-    try {
-      await CancelDownload();
-    } catch (e) {
-      logToBackend("error", `CancelDownload failed: ${e}`);
-      setStopping(false);
-    }
-  }
-
-  function reset() {
-    setUrl("");
-    setPhase("idle");
-    setTracks([]);
-    setDlPercent(0);
-    setPlaylistInfo(null);
-    setStopping(false);
-  }
-
-  const busy = phase === "downloading";
-  const playlist = isPlaylistUrl(url);
-  const doneCount = tracks.filter((t) => t.phase === "done").length;
 
   return (
     <div className="min-h-screen bg-background text-foreground flex flex-col">
@@ -310,110 +291,76 @@ export default function Home() {
         {/* URL input */}
         <div className="flex flex-col gap-2">
           <label className="text-xs text-muted-foreground">
-            YouTube Music URL{" "}
-            {url && (
+            YouTube Music URLs — one per line{" "}
+            {urls.length > 0 && (
               <span className="text-primary font-medium">
-                — {playlist ? "Playlist" : "Single track"}
+                — {urls.length} link{urls.length !== 1 ? "s" : ""}
+                {playlistCount > 0 ? ` (${playlistCount} playlist)` : ""}
               </span>
             )}
           </label>
-          <div className="flex gap-2">
-            <Input
-              placeholder="https://music.youtube.com/watch?v=... or playlist?list=..."
-              value={url}
-              onChange={(e) => setUrl(e.target.value)}
-              onKeyDown={(e) => e.key === "Enter" && handleStart()}
-              disabled={busy}
-            />
-            <Button onClick={handleStart} disabled={!url.trim() || busy}>
-              {busy ? "Downloading..." : "Download"}
+          <Textarea
+            placeholder={
+              "https://music.youtube.com/watch?v=...\nhttps://music.youtube.com/playlist?list=..."
+            }
+            value={input}
+            onChange={(e) => setInput(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+                e.preventDefault();
+                handleAdd();
+              }
+            }}
+            rows={3}
+            className="text-sm font-mono resize-y max-h-48"
+          />
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs text-muted-foreground">
+              Ctrl+Enter to add · up to 3 downloads run at once
+            </span>
+            <Button onClick={handleAdd} disabled={urls.length === 0} className="gap-2">
+              <ListPlus size={14} />
+              Add to queue
             </Button>
           </div>
         </div>
 
-        {/* Progress bar + Stop button */}
-        {phase === "downloading" && (
-          <div className="flex flex-col gap-1.5">
+        {/* Queue */}
+        {jobs.length > 0 && (
+          <div className="flex flex-col gap-3">
             <div className="flex items-center justify-between">
-              <div className="flex items-center gap-3">
-                {playlistInfo ? (
-                  <span className="text-xs text-muted-foreground animate-pulse">
-                    Track {playlistInfo.current} of {playlistInfo.total}
-                  </span>
-                ) : (
-                  <span className="text-xs text-muted-foreground animate-pulse">
-                    Downloading...
-                  </span>
+              <span className="text-xs text-muted-foreground">
+                {activeCount > 0
+                  ? `${activeCount} active · ${finishedCount} finished`
+                  : `${finishedCount} finished`}
+              </span>
+              <div className="flex items-center gap-2">
+                {activeCount > 0 && (
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={cancelAll}
+                    className="h-7 px-2.5 gap-1.5 text-xs"
+                  >
+                    <Square size={11} />
+                    Stop all
+                  </Button>
                 )}
-                {dlPercent > 0 && (
-                  <span className="text-xs tabular-nums text-muted-foreground">
-                    {dlPercent}%
-                  </span>
+                {finishedCount > 0 && (
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    onClick={clearFinished}
+                    className="h-7 px-2.5 text-xs text-muted-foreground"
+                  >
+                    Clear finished
+                  </Button>
                 )}
               </div>
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={handleStop}
-                disabled={stopping}
-                className="h-7 px-2.5 gap-1.5 text-xs"
-              >
-                <Square size={11} />
-                {stopping ? "Stopping..." : "Stop"}
-              </Button>
             </div>
-            <div className="h-1 w-full rounded-full bg-muted overflow-hidden">
-              <div
-                className="h-full bg-primary transition-all duration-150 ease-linear"
-                style={{ width: `${dlPercent}%` }}
-              />
-            </div>
-          </div>
-        )}
-
-        {/* Track list */}
-        {tracks.length > 0 && (
-          <div className="flex flex-col gap-2">
-            {(phase === "done" || phase === "cancelled" || playlistInfo) && (
-              <div className="flex items-center justify-between">
-                <span className="text-xs text-muted-foreground">
-                  {phase === "cancelled"
-                    ? `Stopped — ${doneCount} track${doneCount !== 1 ? "s" : ""} downloaded`
-                    : phase === "done"
-                    ? `${doneCount} track${doneCount !== 1 ? "s" : ""} downloaded`
-                    : `${doneCount} of ${playlistInfo?.total ?? "?"} tagged`}
-                </span>
-              </div>
-            )}
-            <div className="flex flex-col gap-2">
-              {tracks.map((item) => (
-                <TrackCard key={item.index} item={item} />
-              ))}
-            </div>
-          </div>
-        )}
-
-        {/* Done actions */}
-        {(phase === "done" || phase === "cancelled") && (
-          <Button variant="outline" onClick={reset}>
-            Download another
-          </Button>
-        )}
-
-        {/* Error */}
-        {phase === "error" && (
-          <div className="flex flex-col gap-2">
-            <p className="text-xs text-destructive">
-              Something went wrong. Check the log file for details.
-            </p>
-            <div className="flex gap-2">
-              <Button variant="outline" onClick={reset}>
-                Try again
-              </Button>
-              <Button variant="outline" onClick={() => setBugOpen(true)}>
-                Report bug
-              </Button>
-            </div>
+            {jobs.map((job) => (
+              <JobCard key={job.id} job={job} />
+            ))}
           </div>
         )}
       </div>
