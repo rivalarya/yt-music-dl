@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -35,6 +36,18 @@ func NewApp() *App {
 }
 
 func (a *App) startup(ctx context.Context) { a.ctx = ctx }
+
+func (a *App) GetVersion() string {
+	var cfg struct {
+		Info struct {
+			ProductVersion string `json:"productVersion"`
+		} `json:"info"`
+	}
+	if err := json.Unmarshal(wailsConfig, &cfg); err != nil {
+		return ""
+	}
+	return cfg.Info.ProductVersion
+}
 
 func (a *App) CheckDeps() (deps.DepStatus, error) {
 	logger.Log.Info("checking dependencies")

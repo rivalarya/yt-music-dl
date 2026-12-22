@@ -1,7 +1,9 @@
 "use client";
 
+import { useEffect, useState } from "react";
 import { Github, Globe, Heart, Send, LucideIcon } from "lucide-react";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { GetVersion } from "@/lib/wails";
 
 type Props = { open: boolean; onClose: () => void };
 
@@ -37,11 +39,18 @@ function LinkRow({ href, icon: Icon, label, sub }: LinkItem) {
 }
 
 export function AboutModal({ open, onClose }: Props) {
+  const [version, setVersion] = useState("");
+
+  useEffect(() => {
+    GetVersion().then(setVersion).catch(() => setVersion(""));
+  }, []);
+
   return (
     <Dialog open={open} onOpenChange={onClose}>
       <DialogContent className="max-w-sm">
         <DialogHeader>
           <DialogTitle>YT Music Downloader</DialogTitle>
+          {version && <p className="text-xs text-muted-foreground">Version {version}</p>}
         </DialogHeader>
         <div className="flex flex-col gap-4">
           <p className="text-xs text-muted-foreground">

@@ -17,6 +17,7 @@ import {
   OpenFolder,
   GetLogDir,
   GetMp3Tags,
+  GetVersion,
   LogFrontend,
 } from "../wailsjs/go/main/App";
 
@@ -39,6 +40,7 @@ export {
   OpenFolder,
   GetLogDir,
   GetMp3Tags,
+  GetVersion,
   LogFrontend,
 };
 

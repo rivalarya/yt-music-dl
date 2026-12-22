@@ -14,6 +14,9 @@ import (
 //go:embed all:frontend/out
 var assets embed.FS
 
+//go:embed wails.json
+var wailsConfig []byte
+
 func main() {
 	exe, err := os.Executable()
 	if err == nil {
